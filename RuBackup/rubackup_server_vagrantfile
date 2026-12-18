@@ -1,1 +1,147 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+boxconfig = {
+  :vm_name    => "rubackup_srv",
+  :hostname   => "rubackup-srv",
+  :box_name   => "ubuntu-jammy-yandex",
+  :ip         => "192.168.0.121",
+  :memory     => 5072,
+  :cpus       => 1,
+  :bridge     => "TP-Link Wireless N PCI Express Adapter",
+  # Версия ребэкап
+  :rb_version => "2.8.0.0.0.25-1"
+}
+
+Vagrant.configure("2") do |config|
+  config.vm.define boxconfig[:vm_name] do |box|
+    box.vm.box = boxconfig[:box_name]
+    box.vm.hostname = boxconfig[:hostname]
+
+    # Сетевой мост (Bridged) на 2-м адаптере VirtualBox (в Ubuntu 22.04 получает имя enp0s8)
+    box.vm.network "public_network",
+      ip: boxconfig[:ip],
+      bridge: boxconfig[:bridge],
+      adapter: 2,
+      nic_type: "82540EM"
+
+    box.vm.provider "virtualbox" do |v|
+      v.name = boxconfig[:vm_name]
+      v.memory = boxconfig[:memory]
+      v.cpus = boxconfig[:cpus]
+    end
+
+    box.vm.provision "shell", inline: <<-SHELL.gsub("\r\n", "\n")
+      export DEBIAN_FRONTEND=noninteractive
+
+      # 1. Настройка SSH и /etc/hosts (удаление 127.0.2.1 от Vagrant)
+      mkdir -p /root/.ssh
+      cp /home/vagrant/.ssh/authorized_keys /root/.ssh/
+      sed -i 's/#PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config
+      systemctl restart ssh
+
+      sed -i '/^127\\.0\\.2\\.1/d' /etc/hosts
+      grep -q "#{boxconfig[:hostname]}" /etc/hosts || cat <<EOF >> /etc/hosts
+#{boxconfig[:ip]} #{boxconfig[:hostname]}
+#192.168.0.130 pg-db-1 pg1
+#192.168.0.131 pg-db-2 pg2
+#192.168.0.132 pg-db-3 pg3
+EOF
+
+      # 2. Обновление и установка зависимостей Rubackup
+      apt-get update
+      apt-get install -y net-tools \
+        sudo lsof libcurl4 openssl mailutils wget curl gnupg ca-certificates
+
+      # 3. Установка и настройка PostgreSQL 14
+      apt-get install -y postgresql postgresql-contrib
+      systemctl enable --now postgresql
+      sudo -u postgres psql -c "ALTER USER postgres PASSWORD '12345';"
+
+      PG_CONF="/etc/postgresql/14/main/postgresql.conf"
+      PG_HBA="/etc/postgresql/14/main/pg_hba.conf"
+
+      grep -q "# Custom Vagrant Config" "$PG_CONF" || cat <<EOF >> "$PG_CONF"
+
+# Custom Vagrant Config
+listen_addresses = '*'
+wal_level = replica
+archive_mode = on
+archive_command = 'test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f'
+archive_timeout = 300
+EOF
+
+      sed -i "s/local   all             postgres                                peer/local   all             postgres                                trust/g" "$PG_HBA"
+      grep -q "192.168.0.0/24" "$PG_HBA" || echo "host    all             all             192.168.0.0/24          scram-sha-256" >> "$PG_HBA"
+
+      WAL_DIR="/var/lib/postgresql/wal_archive"
+      mkdir -p "$WAL_DIR"
+      chown -R postgres:postgres "$WAL_DIR"
+      chmod 700 "$WAL_DIR"
+      systemctl restart postgresql
+
+          # 4. Подключение официального репозитория RuBackup (только ветка public без public-testing)
+      SUB="dl"
+      DOMAIN="astralinux.ru"
+      REPO_PATH="rubackup/repository-deb-main"
+      KEY_URL="https://${SUB}.${DOMAIN}/artifactory/api/security/keypair/gc-astra-official-repo-key/public"
+      wget -qO- "$KEY_URL" | gpg --dearmor > /etc/apt/trusted.gpg.d/rubackup-deb.gpg
+      echo "deb https://${SUB}.${DOMAIN}/${REPO_PATH}/ ubuntu_22.04 public" > /etc/apt/sources.list.d/rubackup_deb.list
+      apt-get update
+
+      # 5. Установка пакетов RuBackup 
+      apt-mark unhold rubackup-* 2>/dev/null || true
+      VER="#{boxconfig[:rb_version]}"
+      if [ -n "$VER" ]; then
+        apt-get install -y --allow-downgrades \
+          rubackup-common=$VER \
+          rubackup-client=$VER \
+          rubackup-server=$VER \
+          rubackup-common-gui=$VER \
+          rubackup-rest-api=$VER
+        apt-mark hold rubackup-*
+      else
+        apt-get install -y \
+          rubackup-common \
+          rubackup-client \
+          rubackup-server \
+          rubackup-common-gui \
+          rubackup-rest-api
+      fi
+
+
+      # 6. Переменные окружения и группы пользователей
+      grep -q "/opt/rubackup/bin" /root/.bashrc || echo 'export PATH=$PATH:/opt/rubackup/bin' >> /root/.bashrc
+      grep -q "/opt/rubackup/lib" /root/.bashrc || echo 'export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/opt/rubackup/lib' >> /root/.bashrc
+      export PATH=$PATH:/opt/rubackup/bin
+      export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/opt/rubackup/lib
+
+      usermod -a -G rubackup vagrant
+      usermod -a -G rubackup root
+
+      # 7. Подготовка каталогов и инициализация rb_init (автоопределение интерфейса по IP, по умолчанию enp0s8)
+      mkdir -p /mnt/data/{opt_rubackup,rubackup_tmp,rubackup_pool}
+      mkdir -p /opt/rubackup /default_pool /rubackup_tmp
+      mount --bind /mnt/data/opt_rubackup /opt/rubackup
+      grep -q "/mnt/data/opt_rubackup" /etc/fstab || echo "/mnt/data/opt_rubackup /opt/rubackup none bind 0 0" >> /etc/fstab
+
+      NET_IF=$(ip -o -4 addr show | awk '$4 ~ /^192\\.168\\.0\\.121\\// {print $2}')
+      NET_IF=${NET_IF:-enp0s8}
+      /opt/rubackup/bin/rb_init -y -n primary-server -H localhost -X 12345 -Y Пароль_для_рубекап -i "$NET_IF" -f /default_pool -l /rubackup_tmp -R yes
+
+      # 8. Настройка доступа к Tucana по сети (0.0.0.0:5656) и запуск служб
+      sed -i 's/^APP_HOST=localhost/APP_HOST=0.0.0.0/' /opt/rubackup/etc/rubackup_api.env
+      systemctl enable --now rubackup_client rubackup_server rubackup_api
+      systemctl restart rubackup_client rubackup_server rubackup_api
+    SHELL
+  end
+end
+
+# обновить /etc/hosts на основном сервере (rubackup-srv)
+# после устаноки PG хостов
+#cat <<EOF >> /etc/hosts
+#192.168.0.130 pg1
+#192.168.0.131 pg2
+#192.168.0.132 pg3
+#EOF
 
