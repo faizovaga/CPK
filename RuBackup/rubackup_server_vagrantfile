@@ -6,7 +6,7 @@ boxconfig = {
   :hostname   => "rubackup-srv",
   :box_name   => "ubuntu-jammy-yandex",
   :ip         => "192.168.0.121",
-  :memory     => 5072,
+  :memory     => 5072, # более 4ГGb, по рекомендации из офиц.документации
   :cpus       => 1,
   :bridge     => "TP-Link Wireless N PCI Express Adapter",
   # Версия ребэкап
@@ -56,7 +56,7 @@ EOF
       # 3. Установка и настройка PostgreSQL 14
       apt-get install -y postgresql postgresql-contrib
       systemctl enable --now postgresql
-      sudo -u postgres psql -c "ALTER USER postgres PASSWORD '12345';"
+      sudo -u postgres psql -c "ALTER USER postgres PASSWORD '12345';" # Пароль поменять на свой
 
       PG_CONF="/etc/postgresql/14/main/postgresql.conf"
       PG_HBA="/etc/postgresql/14/main/pg_hba.conf"
